@@ -1,0 +1,9 @@
+/build/
+/data/
+/.venv/
+__pycache__/
+*.pyc
+/results/raw/
+/fuzz_out/
+compile_commands.json
+.cache/
