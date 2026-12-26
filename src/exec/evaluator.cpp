@@ -20,46 +20,45 @@ struct MulOp {
   static bool apply(int64_t a, int64_t b, int64_t* r) { return __builtin_mul_overflow(a, b, r); }
 };
 
-template <class Op>
-bool arith_vv(const int64_t* a, const int64_t* b, int64_t* out, const uint32_t* sel, uint32_t n) {
+// When most rows are active, computing every physical row in [0, extent) is
+// faster than indirecting through the selection vector (no gather, tighter
+// loop). Inactive rows must not raise errors, so if any overflow is seen the
+// active rows alone are checked again.
+inline bool dense_enough(const uint32_t* sel, uint32_t n) { return sel != nullptr && n > 0 && 4 * (sel[n - 1] + 1) <= 5 * n; }
+
+template <class Op, class A, class B>
+bool arith_loop(A a, B b, int64_t* out, const uint32_t* sel, uint32_t n) {
   bool ovf = false;
-  if (sel != nullptr) {
-    for (uint32_t i = 0; i < n; ++i) {
-      const uint32_t r = sel[i];
-      ovf |= Op::apply(a[r], b[r], &out[r]);
-    }
-  } else {
-    for (uint32_t i = 0; i < n; ++i) ovf |= Op::apply(a[i], b[i], &out[i]);
+  if (sel == nullptr) {
+    for (uint32_t i = 0; i < n; ++i) ovf |= Op::apply(a(i), b(i), &out[i]);
+    return ovf;
+  }
+  if (dense_enough(sel, n)) {
+    const uint32_t extent = sel[n - 1] + 1;
+    for (uint32_t r = 0; r < extent; ++r) ovf |= Op::apply(a(r), b(r), &out[r]);
+    if (!ovf) return false;
+    ovf = false;  // recheck only the active rows
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t r = sel[i];
+    ovf |= Op::apply(a(r), b(r), &out[r]);
   }
   return ovf;
+}
+
+template <class Op>
+bool arith_vv(const int64_t* a, const int64_t* b, int64_t* out, const uint32_t* sel, uint32_t n) {
+  return arith_loop<Op>([a](uint32_t r) { return a[r]; }, [b](uint32_t r) { return b[r]; }, out, sel, n);
 }
 
 template <class Op>
 bool arith_vc(const int64_t* a, int64_t c, int64_t* out, const uint32_t* sel, uint32_t n) {
-  bool ovf = false;
-  if (sel != nullptr) {
-    for (uint32_t i = 0; i < n; ++i) {
-      const uint32_t r = sel[i];
-      ovf |= Op::apply(a[r], c, &out[r]);
-    }
-  } else {
-    for (uint32_t i = 0; i < n; ++i) ovf |= Op::apply(a[i], c, &out[i]);
-  }
-  return ovf;
+  return arith_loop<Op>([a](uint32_t r) { return a[r]; }, [c](uint32_t) { return c; }, out, sel, n);
 }
 
 template <class Op>
 bool arith_cv(int64_t c, const int64_t* b, int64_t* out, const uint32_t* sel, uint32_t n) {
-  bool ovf = false;
-  if (sel != nullptr) {
-    for (uint32_t i = 0; i < n; ++i) {
-      const uint32_t r = sel[i];
-      ovf |= Op::apply(c, b[r], &out[r]);
-    }
-  } else {
-    for (uint32_t i = 0; i < n; ++i) ovf |= Op::apply(c, b[i], &out[i]);
-  }
-  return ovf;
+  return arith_loop<Op>([c](uint32_t) { return c; }, [b](uint32_t r) { return b[r]; }, out, sel, n);
 }
 
 template <template <class> class Kernel, class... Args>
@@ -186,7 +185,11 @@ void ExprEvaluator::build(Node& node, const BoundExpr& expr) {
   for (size_t i = 0; i < expr.args.size(); ++i) build(node.kids[i], *expr.args[i]);
   switch (expr.kind) {
     case BoundKind::Constant:
-    case BoundKind::Arith: node.values.reserve(capacity_ * width(expr.phys)); break;
+    case BoundKind::Arith:
+      // Zeroed: the dense arithmetic path reads inactive rows of child results.
+      node.values.reserve(capacity_ * width(expr.phys));
+      std::memset(node.values.as<void>(), 0, capacity_ * width(expr.phys));
+      break;
     case BoundKind::Compare:
       if (expr.compare_as_text) {
         node.values.reserve(capacity_ * sizeof(std::string_view));
