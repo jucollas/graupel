@@ -54,9 +54,14 @@ struct GroupKeyInfo {
   const Dictionary* dict = nullptr;
 };
 
-// Open-addressing hash table from group keys to dense group ids (0, 1, ...).
-// Fixed-width keys (integers, dates, dictionary codes) are compared as
-// int64; plain text keys are compared as strings.
+// Maps group keys to dense group ids (0, 1, ...).
+//
+// Direct mode: when every key is a dictionary code and the product of the
+// dictionary sizes is at most kMaxDirectGroups, the combined code indexes an
+// array (a perfect hash), e.g. Q1's (l_returnflag, l_linestatus) has 3 x 2
+// slots. Otherwise an open-addressing hash table is used: fixed-width keys
+// (integers, dates, dictionary codes) are compared as int64, plain text keys
+// as strings.
 class GroupTable {
  public:
   explicit GroupTable(std::vector<GroupKeyInfo> keys);
@@ -74,19 +79,24 @@ class GroupTable {
   int64_t fixed_key(size_t k, uint32_t g) const { return fixed_[k][g]; }
   const std::string& text_key(size_t k, uint32_t g) const { return text_[k][g]; }
   Value key_value(size_t k, uint32_t g) const;
+  bool direct() const { return !direct_.empty(); }
+
+  static constexpr uint64_t kMaxDirectGroups = 1 << 16;
 
  private:
   struct Slot {
     uint64_t hash;
     uint32_t gid_plus_one;  // 0 = empty
   };
-  uint64_t row_hash(const int64_t* const* fixed, const std::string_view* const* text, uint32_t r) const;
   bool row_equals(uint32_t g, const int64_t* const* fixed, const std::string_view* const* text, uint32_t r) const;
   uint32_t lookup(uint64_t h, const int64_t* const* fixed, const std::string_view* const* text, uint32_t r);
+  uint32_t insert_group(const int64_t* const* fixed, const std::string_view* const* text, uint32_t r);
   void grow();
 
   std::vector<GroupKeyInfo> keys_;
-  std::vector<bool> is_text_;
+  std::vector<uint8_t> is_text_;
+  std::vector<uint32_t> direct_;          // direct mode: combined code -> gid + 1 (0 = not seen)
+  std::vector<uint64_t> direct_stride_;   // direct mode: multiplier of each key's code
   std::vector<std::vector<int64_t>> fixed_;    // per key column (fixed-width keys)
   std::vector<std::vector<std::string>> text_; // per key column (plain text keys)
   std::vector<Slot> slots_;

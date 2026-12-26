@@ -61,21 +61,35 @@ BoundAggregate bind_aggregate(const AggregateSpec& spec, const InputSchema& sche
 
 GroupTable::GroupTable(std::vector<GroupKeyInfo> keys) : keys_(std::move(keys)) {
   const size_t k = keys_.size();
+  if (k > 16) throw Error("at most 16 GROUP BY keys are supported");
   is_text_.resize(k);
   fixed_.resize(k);
   text_.resize(k);
   widened_.resize(k);
-  for (size_t i = 0; i < k; ++i) is_text_[i] = keys_[i].phys == PhysType::Str;
+  for (size_t i = 0; i < k; ++i) is_text_[i] = keys_[i].phys == PhysType::Str ? 1 : 0;
   slots_.assign(64, Slot{0, 0});
   mask_ = slots_.size() - 1;
-}
 
-uint64_t GroupTable::row_hash(const int64_t* const* fixed, const std::string_view* const* text, uint32_t r) const {
-  uint64_t h = 0x2545f4914f6cdd1dULL;
-  for (size_t k = 0; k < keys_.size(); ++k) {
-    h = hash_combine(h, is_text_[k] ? hash_bytes(text[k][r]) : hash_u64(static_cast<uint64_t>(fixed[k][r])));
+  // Direct mode if all keys are dictionary codes with a small combined domain.
+  uint64_t domain = 1;
+  bool direct = k > 0;
+  for (const GroupKeyInfo& key : keys_) {
+    if (key.phys != PhysType::U32 || key.dict == nullptr) {
+      direct = false;
+      break;
+    }
+    direct_stride_.push_back(domain);
+    domain *= std::max<uint64_t>(key.dict->values.size(), 1);
+    if (domain > kMaxDirectGroups) {
+      direct = false;
+      break;
+    }
   }
-  return h;
+  if (direct) {
+    direct_.assign(domain, 0);
+  } else {
+    direct_stride_.clear();
+  }
 }
 
 bool GroupTable::row_equals(uint32_t g, const int64_t* const* fixed, const std::string_view* const* text,
@@ -90,19 +104,24 @@ bool GroupTable::row_equals(uint32_t g, const int64_t* const* fixed, const std::
   return true;
 }
 
+uint32_t GroupTable::insert_group(const int64_t* const* fixed, const std::string_view* const* text, uint32_t r) {
+  const uint32_t g = num_groups_++;
+  for (size_t k = 0; k < keys_.size(); ++k) {
+    if (is_text_[k]) {
+      text_[k].emplace_back(text[k][r]);
+    } else {
+      fixed_[k].push_back(fixed[k][r]);
+    }
+  }
+  return g;
+}
+
 uint32_t GroupTable::lookup(uint64_t h, const int64_t* const* fixed, const std::string_view* const* text, uint32_t r) {
   uint64_t pos = h & mask_;
   for (;;) {
     Slot& s = slots_[pos];
     if (s.gid_plus_one == 0) {
-      const uint32_t g = num_groups_++;
-      for (size_t k = 0; k < keys_.size(); ++k) {
-        if (is_text_[k]) {
-          text_[k].emplace_back(text[k][r]);
-        } else {
-          fixed_[k].push_back(fixed[k][r]);
-        }
-      }
+      const uint32_t g = insert_group(fixed, text, r);
       s.hash = h;
       s.gid_plus_one = g + 1;
       if (static_cast<uint64_t>(num_groups_) * 2 > slots_.size()) grow();
@@ -130,8 +149,41 @@ void GroupTable::find_or_insert(const Vector* key_vectors, const uint32_t* sel, 
   const size_t num_keys = keys_.size();
   const int64_t* fixed_ptrs[16] = {};
   const std::string_view* text_ptrs[16] = {};
-  if (num_keys > 16) throw Error("at most 16 GROUP BY keys are supported");
   const uint32_t extent = sel != nullptr ? sel[n - 1] + 1 : n;
+
+  if (direct()) {
+    // Combined code of every active row, built key by key (dense array: i).
+    hashes_.resize(n);
+    uint64_t* code = hashes_.data();
+    for (size_t k = 0; k < num_keys; ++k) {
+      const uint32_t* src = key_vectors[k].as<uint32_t>();
+      const uint64_t stride = direct_stride_[k];
+      uint32_t i = 0;
+      if (k == 0) {
+        for_each_active(sel, n, [&](uint32_t r) { code[i++] = src[r]; });
+      } else {
+        for_each_active(sel, n, [&](uint32_t r) { code[i++] += src[r] * stride; });
+      }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      uint32_t g = direct_[code[i]];
+      if (g == 0) {
+        // New group: materialize its key values (codes) from the input row.
+        const uint32_t r = sel != nullptr ? sel[i] : i;
+        int64_t key_codes[16];
+        const int64_t* ptrs[16];
+        for (size_t k = 0; k < num_keys; ++k) {
+          key_codes[k] = key_vectors[k].as<uint32_t>()[r];
+          ptrs[k] = &key_codes[k];
+        }
+        g = insert_group(ptrs, text_ptrs, 0) + 1;
+        direct_[code[i]] = g;
+      }
+      gids[i] = g - 1;
+    }
+    return;
+  }
+
   for (size_t k = 0; k < num_keys; ++k) {
     const Vector& v = key_vectors[k];
     switch (v.phys) {
@@ -155,12 +207,33 @@ void GroupTable::find_or_insert(const Vector* key_vectors, const uint32_t* sel, 
       case PhysType::Str: text_ptrs[k] = v.as<std::string_view>(); break;
     }
   }
+  // Hash column at a time (tight loops per key), then probe row at a time.
   hashes_.resize(n);
+  uint64_t* h = hashes_.data();
+  for (size_t k = 0; k < num_keys; ++k) {
+    uint32_t i = 0;
+    if (is_text_[k]) {
+      const std::string_view* t = text_ptrs[k];
+      for_each_active(sel, n, [&](uint32_t r) {
+        const uint64_t x = hash_bytes(t[r]);
+        h[i] = k == 0 ? x : hash_combine(h[i], x);
+        ++i;
+      });
+    } else {
+      const int64_t* f = fixed_ptrs[k];
+      if (k == 0) {
+        for_each_active(sel, n, [&](uint32_t r) { h[i++] = hash_u64(static_cast<uint64_t>(f[r])); });
+      } else {
+        for_each_active(sel, n, [&](uint32_t r) {
+          h[i] = hash_combine(h[i], hash_u64(static_cast<uint64_t>(f[r])));
+          ++i;
+        });
+      }
+    }
+  }
   uint32_t i = 0;
-  for_each_active(sel, n, [&](uint32_t r) { hashes_[i++] = row_hash(fixed_ptrs, text_ptrs, r); });
-  i = 0;
   for_each_active(sel, n, [&](uint32_t r) {
-    gids[i] = lookup(hashes_[i], fixed_ptrs, text_ptrs, r);
+    gids[i] = lookup(h[i], fixed_ptrs, text_ptrs, r);
     ++i;
   });
 }
@@ -168,12 +241,23 @@ void GroupTable::find_or_insert(const Vector* key_vectors, const uint32_t* sel, 
 uint32_t GroupTable::find_or_insert_row(const int64_t* fixed, const std::string_view* text) {
   const int64_t* fixed_ptrs[16] = {};
   const std::string_view* text_ptrs[16] = {};
-  if (keys_.size() > 16) throw Error("at most 16 GROUP BY keys are supported");
   for (size_t k = 0; k < keys_.size(); ++k) {
     fixed_ptrs[k] = fixed + k;
     text_ptrs[k] = text + k;
   }
-  return lookup(row_hash(fixed_ptrs, text_ptrs, 0), fixed_ptrs, text_ptrs, 0);
+  if (direct()) {
+    uint64_t code = 0;
+    for (size_t k = 0; k < keys_.size(); ++k) code += static_cast<uint64_t>(fixed[k]) * direct_stride_[k];
+    uint32_t& slot = direct_[code];
+    if (slot == 0) slot = insert_group(fixed_ptrs, text_ptrs, 0) + 1;
+    return slot - 1;
+  }
+  uint64_t h = 0;
+  for (size_t k = 0; k < keys_.size(); ++k) {
+    const uint64_t x = is_text_[k] ? hash_bytes(text[k]) : hash_u64(static_cast<uint64_t>(fixed[k]));
+    h = k == 0 ? x : hash_combine(h, x);
+  }
+  return lookup(h, fixed_ptrs, text_ptrs, 0);
 }
 
 Value GroupTable::key_value(size_t k, uint32_t g) const {
@@ -262,8 +346,38 @@ void AggStates::resize(uint32_t groups) {
   }
 }
 
+namespace {
+
+// With few groups, consecutive rows usually update the same accumulator and
+// every add waits for the previous store (a store-to-load forwarding chain).
+// Spreading rows over kLanes copies of the accumulators breaks the chain.
+constexpr uint32_t kLanes = 4;
+constexpr uint32_t kSmallGroups = 16;
+
+template <class Acc, class Get>
+void scatter_add_small(Acc* acc, uint32_t groups, const uint32_t* gids, uint32_t n, Get get) {
+  Acc lanes[kLanes][kSmallGroups] = {};
+  uint32_t i = 0;
+  for (; i + kLanes <= n; i += kLanes) {
+    for (uint32_t l = 0; l < kLanes; ++l) lanes[l][gids[i + l]] += get(i + l);
+  }
+  for (; i < n; ++i) lanes[0][gids[i]] += get(i);
+  for (uint32_t g = 0; g < groups; ++g) {
+    Acc total = 0;
+    for (uint32_t l = 0; l < kLanes; ++l) total += lanes[l][g];
+    acc[g] += total;
+  }
+}
+
+}  // namespace
+
 void AggStates::add_counts(const uint32_t* gids, uint32_t n) {
   int64_t* c = counts_.data();
+  const uint32_t groups = static_cast<uint32_t>(counts_.size());
+  if (groups <= kSmallGroups) {
+    scatter_add_small<int64_t>(c, groups, gids, n, [](uint32_t) { return int64_t{1}; });
+    return;
+  }
   for (uint32_t i = 0; i < n; ++i) ++c[gids[i]];
 }
 
@@ -275,6 +389,15 @@ void AggStates::update(size_t a, const Vector& v, const uint32_t* sel, uint32_t 
     case AggFunc::Avg: {
       const int64_t* x = v.as<int64_t>();
       int128_t* acc = s.sum.data();
+      const uint32_t groups = static_cast<uint32_t>(counts_.size());
+      if (groups <= kSmallGroups) {
+        if (sel != nullptr) {
+          scatter_add_small<int128_t>(acc, groups, gids, n, [&](uint32_t i) { return int128_t{x[sel[i]]}; });
+        } else {
+          scatter_add_small<int128_t>(acc, groups, gids, n, [&](uint32_t i) { return int128_t{x[i]}; });
+        }
+        break;
+      }
       uint32_t i = 0;
       for_each_active(sel, n, [&](uint32_t r) { acc[gids[i++]] += x[r]; });
       break;
