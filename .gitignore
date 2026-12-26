@@ -3,7 +3,7 @@
 /.venv/
 __pycache__/
 *.pyc
-/results/raw/
+/results/latest/
 /fuzz_out/
 compile_commands.json
 .cache/
