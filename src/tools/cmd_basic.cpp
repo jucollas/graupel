@@ -1,5 +1,6 @@
 // load, info, query and membw subcommands.
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -164,21 +165,27 @@ int cmd_membw(const Args& a) {
     ThreadPool pool(t);
     std::vector<uint64_t> sums(static_cast<size_t>(t) * 8, 0);  // one cache line per thread
     std::vector<double> gbps;
+    // Work is handed out in 1 MiB chunks from a shared counter, as the engine hands out
+    // morsels, so a thread slowed down by another process does not hold up the others.
+    constexpr size_t kChunk = (size_t{1} << 20) / sizeof(uint64_t);
     for (int rep = 0; rep < reps + 1; ++rep) {
+      std::atomic<size_t> next{0};
       const double t0 = now_ms();
       pool.run(t, [&](int tid) {
-        const size_t begin = n * static_cast<size_t>(tid) / static_cast<size_t>(t);
-        const size_t end = n * static_cast<size_t>(tid + 1) / static_cast<size_t>(t);
         uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-        size_t i = begin;
-        for (; i + 4 <= end; i += 4) {
-          s0 += data[i];
-          s1 += data[i + 1];
-          s2 += data[i + 2];
-          s3 += data[i + 3];
+        for (size_t begin = next.fetch_add(kChunk, std::memory_order_relaxed); begin < n;
+             begin = next.fetch_add(kChunk, std::memory_order_relaxed)) {
+          const size_t end = std::min(n, begin + kChunk);
+          size_t i = begin;
+          for (; i + 4 <= end; i += 4) {
+            s0 += data[i];
+            s1 += data[i + 1];
+            s2 += data[i + 2];
+            s3 += data[i + 3];
+          }
+          for (; i < end; ++i) s0 += data[i];
         }
-        for (; i < end; ++i) s0 += data[i];
-        sums[static_cast<size_t>(tid) * 8] = s0 + s1 + s2 + s3;
+        sums[static_cast<size_t>(tid) * 8] += s0 + s1 + s2 + s3;
       });
       const double ms = now_ms() - t0;
       if (rep > 0) gbps.push_back(static_cast<double>(n * sizeof(uint64_t)) / (ms * 1e6));  // first run is warm-up
