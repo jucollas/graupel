@@ -3,13 +3,16 @@
 
   E1 engines    row-at-a-time vs vectorized vs hand-written loops, 1 thread
   E2 threads    vectorized Q1/Q3/Q6 with 1..8 threads, hardware counters
+                (then two more rounds with 1 and 8 threads: run-to-run variation)
   E3 morsels    morsel size with 8 threads
   E4 batch      batch size, 1 thread
   E5 pruning    original order vs sorted by l_shipdate, pruning on/off
   E6 blocks     block size, original order and sorted
-  E7 cold       warm (page cache) vs cold (evicted) table files
+  E7 cold       warm (page cache) vs cold (evicted) table files, with and
+                without prefetching the needed column chunks
   E8 membw      memory read bandwidth, 1..8 threads
-  E9 duckdb     DuckDB on the same data and thread counts
+  E9 duckdb     DuckDB vs graupel on the same data and thread counts,
+                alternating per query so both see the same background load
 
 Layout variants for E5/E6 (lineitem with only the Q1/Q6 columns, sorted or
 not, several block sizes) are written to <data>/variants/ (outside git).
@@ -187,6 +190,10 @@ def main() -> int:
             r.bench("E2", args.data, q, "vector", threads=threads_all)
         for q in ("q1", "q6"):
             r.bench("E2", args.data, q, "handcoded")
+        for rnd in (2, 3):
+            r.note(f"E2-r{rnd}")
+            for q in ("q1", "q3", "q6"):
+                r.bench(f"E2-r{rnd}", args.data, q, "vector", threads="1,8")
     if want("E3"):
         r.note("E3")
         for m in (1024, 4096, 16384, 65536):
@@ -218,14 +225,17 @@ def main() -> int:
             for t in (1, 8):
                 r.bench("E7", args.data, q, "vector", threads=t)
                 r.bench("E7", args.data, q, "vector", threads=t, reps=min(r.reps, 7), extra=["--cold"])
+                r.bench("E7", args.data, q, "vector", threads=t, reps=min(r.reps, 7), extra=["--cold", "--no-prefetch"])
     if want("E8"):
         r.note("E8")
         sh([args.graupel, "membw", "--mb", "1024", "--threads", threads_all, "--reps", "7", "--json", raw])
     if want("E9"):
         r.note("E9")
-        sh([sys.executable, os.path.join(os.path.dirname(__file__), "duckdb_bench.py"), "--db",
-            os.path.join(args.data, "tpch.duckdb"), "--threads", threads_all, "--reps", str(r.reps), "--json", raw,
-            "--label", "E9"])
+        for q in ("q1", "q3", "q6"):
+            r.bench("E9", args.data, q, "vector", threads="1,2,4,8")
+            sh([sys.executable, os.path.join(os.path.dirname(__file__), "duckdb_bench.py"), "--db",
+                os.path.join(args.data, "tpch.duckdb"), "--queries", q, "--threads", "1,2,4,8", "--reps", str(r.reps),
+                "--json", raw, "--label", "E9"])
     print(f"raw measurements in {raw}; now run: scripts/report.py --raw {raw}")
     return 0
 
