@@ -103,8 +103,12 @@ def bg(d, e):
         return ""
     n = d.env.get("logical_cpus", "?")
     if "background_cpus_during" in b:
+        waited = "" if b.get("cpu_wait_share_max") is None else \
+            (f" In configurations that left a logical CPU free, the benchmark's threads waited for a CPU at most "
+             f"{100 * b['cpu_wait_share_max']:.1f}% of their time.")
         return (f"_Other processes kept {b['background_cpus_during']:.1f} of {n} logical CPUs busy on average while "
-                f"this experiment ran ({b['background_cpus']:.1f} just before it)._")
+                f"this experiment ran ({b['background_cpus']:.1f} just before it); this includes extra time they "
+                f"needed because the experiment competed with them for cores and memory.{waited}_")
     return (f"_Other processes kept {b['background_cpus']:.1f} of {n} logical CPUs busy just before this experiment "
             f"(this run did not yet record the load during it)._")
 

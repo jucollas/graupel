@@ -14,11 +14,20 @@
   E9 duckdb     DuckDB vs graupel on the same data and thread counts,
                 alternating per query so both see the same background load
 
-Noise: the background load of other processes is measured before and while
-each experiment runs (CPU time of the whole machine minus our own). With
---wait-quiet the script waits for a quiet machine first, and with --attempts N
-it repeats an experiment (up to N times) while that load exceeded
---max-background; scripts/report.py uses the last attempt.
+Noise: for every experiment the script records the load of other processes
+just before and while it runs (CPU time of the whole machine minus our own;
+while it runs this also includes the extra time other processes need because
+the benchmark competes with them for cores and memory). The benchmarks record,
+per repetition, how long their own threads were runnable but waiting for a CPU
+(run_delay in /proc/self/task/*/schedstat): the direct sign of being
+disturbed. With --wait-quiet the script first waits for a quiet machine, and
+with --attempts N it repeats an experiment (up to N times) while any of its
+configurations that leave a logical CPU free spent more than --max-cpu-wait of
+its thread time waiting (with every logical CPU in use, the benchmark has to
+share them with the operating system and the desktop, so it always waits);
+scripts/report.py uses the last attempt. Neither number sees another process
+on the second hardware thread of a core the benchmark uses, or competing for
+memory bandwidth: the spread of the repetitions shows that.
 
 Layout variants for E5/E6 (lineitem with only the Q1/Q6 columns, sorted or
 not, several block sizes) are written to <data>/variants/ (outside git).
@@ -52,6 +61,14 @@ def cpu_times():
         vals = [int(x) for x in f.readline().split()[1:9]]
     idle = vals[3] + vals[4]
     return sum(vals), idle
+
+
+def cpu_wait_share(rec: dict) -> float | None:
+    """Share of a benchmark's thread time spent runnable but waiting for a CPU."""
+    waits, reps = rec.get("cpu_wait_ms"), rec.get("reps_ms")
+    if not waits or not reps:
+        return None
+    return sum(waits) / max(sum(reps) * rec.get("threads", 1), 1e-9)
 
 
 def own_cpu_seconds() -> float:
@@ -135,6 +152,7 @@ class Runner:
             self.wait_quiet()
             before = background_cpu(2.0 if self.args.quick else 3.0)
             print(f"== {name}: other processes keep {before:.2f} logical CPUs busy", flush=True)
+            offset = os.path.getsize(self.raw) if os.path.exists(self.raw) else 0
             t0, i0 = cpu_times()
             own0, w0 = own_cpu_seconds(), time.monotonic()
             body()
@@ -142,14 +160,23 @@ class Runner:
             own1, w1 = own_cpu_seconds(), time.monotonic()
             busy_s = ((t1 - t0) - (i1 - i0)) / os.sysconf("SC_CLK_TCK")
             during = max(0.0, busy_s - (own1 - own0)) / max(w1 - w0, 1e-9)
+            with open(self.raw) as f:
+                f.seek(offset)
+                recs = [json.loads(line) for line in f if line.strip()]
+            shares = [x for x in (cpu_wait_share(r) for r in recs if r.get("threads", 1) < os.cpu_count())
+                      if x is not None]
+            worst = max(shares) if shares else None
             self.append({"benchmark": "background", "experiment": name, "attempt": attempt,
                          "background_cpus": round(before, 2), "background_cpus_during": round(during, 2),
+                         "cpu_wait_share_max": None if worst is None else round(worst, 4),
                          "seconds": round(w1 - w0, 1), "loadavg": read_first("/proc/loadavg")})
-            print(f"== {name}: other processes kept {during:.2f} logical CPUs busy while it ran", flush=True)
-            if during <= self.args.max_background:
+            waited = "" if worst is None else \
+                f"; with a CPU left free, benchmark threads waited for one up to {100 * worst:.1f}% of the time"
+            print(f"== {name}: other processes kept {during:.2f} logical CPUs busy while it ran{waited}", flush=True)
+            if worst is None or worst <= self.args.max_cpu_wait:
                 return
             if attempt < self.args.attempts:
-                print(f"   more than {self.args.max_background} CPUs: repeating {name}", flush=True)
+                print(f"   more than {100 * self.args.max_cpu_wait:.1f}% waiting: repeating {name}", flush=True)
 
     def append(self, rec: dict):
         with open(self.raw, "a") as f:
@@ -206,9 +233,11 @@ def main() -> int:
     p.add_argument("--wait-quiet", type=float, default=0, metavar="SECONDS",
                    help="before each experiment, wait up to this long for other processes to go quiet")
     p.add_argument("--max-background", type=float, default=1.0, metavar="CPUS",
-                   help="what counts as quiet: logical CPUs kept busy by other processes")
+                   help="for --wait-quiet: logical CPUs other processes may keep busy")
+    p.add_argument("--max-cpu-wait", type=float, default=0.02, metavar="SHARE",
+                   help="for --attempts: share of thread time a configuration may spend waiting for a CPU")
     p.add_argument("--attempts", type=int, default=1,
-                   help="repeat an experiment up to this many times while the machine was not quiet")
+                   help="repeat an experiment up to this many times while it was disturbed")
     args = p.parse_args()
 
     os.makedirs(args.out, exist_ok=True)

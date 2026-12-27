@@ -1,6 +1,7 @@
 // bench subcommand: repeated, verified timings with optional hardware counters.
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 
@@ -75,6 +76,24 @@ int64_t storage_read_bytes() {
   return -1;
 }
 
+// Total time the threads of this process have spent runnable but waiting for a
+// CPU (run_delay in /proc/self/task/*/schedstat), in ms, or -1 if unavailable.
+// It grows when other processes occupy the CPUs the benchmark wants to use.
+double cpu_wait_ms() {
+  double total = 0;
+  bool any = false;
+  std::error_code ec;
+  for (const auto& task : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+    std::ifstream f(task.path() / "schedstat");
+    uint64_t on_cpu_ns = 0, waited_ns = 0;
+    if (f >> on_cpu_ns >> waited_ns) {
+      total += static_cast<double>(waited_ns) / 1e6;
+      any = true;
+    }
+  }
+  return any ? total : -1;
+}
+
 }  // namespace
 
 int cmd_bench(const Args& a) {
@@ -130,7 +149,7 @@ int cmd_bench(const Args& a) {
     for (int i = 1; i < warmup; ++i) runner.run(nullptr);
     const std::vector<std::string> paths = catalog.open_paths();
 
-    std::vector<double> times, run_ms, combine_ms, resident, read_mb;
+    std::vector<double> times, run_ms, combine_ms, resident, read_mb, wait_ms;
     QueryStats last;
     CounterSample total_counters;
     for (int rep = 0; rep < reps; ++rep) {
@@ -145,13 +164,16 @@ int cmd_bench(const Args& a) {
       }
       QueryStats st;
       const int64_t io0 = storage_read_bytes();
+      const double w0 = cpu_wait_ms();
       const CounterSample c0 = read_counters();
       const double t0 = now_ms();
       ResultTable r = runner.run(&st);
       const double t1 = now_ms();
       total_counters += read_counters() - c0;
+      const double w1 = cpu_wait_ms();
       const int64_t io1 = storage_read_bytes();
       if (io0 >= 0 && io1 >= 0) read_mb.push_back(static_cast<double>(io1 - io0) / 1e6);
+      if (w0 >= 0 && w1 >= 0) wait_ms.push_back(w1 - w0);
       std::string why;
       if (!results_equal(reference, r, 1e-9, &why)) throw Error("result changed between repetitions: " + why);
       times.push_back(t1 - t0);
@@ -206,6 +228,7 @@ int cmd_bench(const Args& a) {
       if (cold) j += ",\"resident_fraction_before\":" + json_list(resident);
       j += std::string(",\"prefetch\":") + (o.prefetch ? "true" : "false");
       if (!read_mb.empty()) j += ",\"storage_read_mb\":" + json_list(read_mb);
+      if (!wait_ms.empty()) j += ",\"cpu_wait_ms\":" + json_list(wait_ms);
       if (counters && counter_error.empty()) {
         const double r = static_cast<double>(reps);
         j += ",\"counters_per_rep\":{\"cycles\":" + d(static_cast<double>(total_counters.cycles) / r) +

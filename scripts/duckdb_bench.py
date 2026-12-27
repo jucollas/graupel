@@ -9,6 +9,7 @@ Example: scripts/duckdb_bench.py --db data/sf1/tpch.duckdb --threads 1,2,4,8 --j
 """
 import argparse
 import json
+import os
 import statistics
 import sys
 import time
@@ -24,6 +25,18 @@ def percentile(values, q):
     lo = int(pos)
     hi = min(lo + 1, len(v) - 1)
     return v[lo] + (v[hi] - v[lo]) * (pos - lo)
+
+
+def cpu_wait_ms():
+    """Time the threads of this process (DuckDB's workers included) spent runnable but waiting for a CPU."""
+    total = 0
+    for task in os.listdir("/proc/self/task"):
+        try:
+            with open(f"/proc/self/task/{task}/schedstat") as f:
+                total += int(f.read().split()[1])
+        except (OSError, IndexError, ValueError):
+            pass
+    return total / 1e6
 
 
 def main() -> int:
@@ -45,11 +58,13 @@ def main() -> int:
             con.execute(f"SET threads = {t}")
             for _ in range(args.warmup):
                 con.execute(sql).fetchall()
-            times = []
+            times, waits = [], []
             for _ in range(args.reps):
+                w0 = cpu_wait_ms()
                 t0 = time.perf_counter()
                 con.execute(sql).fetchall()
                 times.append((time.perf_counter() - t0) * 1000)
+                waits.append(cpu_wait_ms() - w0)
             median = statistics.median(times)
             print(f"{name:4} duckdb    threads {t:2}: median {median:8.2f} ms  [p25 {percentile(times, 0.25):8.2f}, "
                   f"p75 {percentile(times, 0.75):8.2f}, min {min(times):8.2f}, max {max(times):8.2f}]", flush=True)
@@ -57,7 +72,7 @@ def main() -> int:
                 rec = {"benchmark": "duckdb", "query": name, "engine": "duckdb", "label": args.label, "threads": t,
                        "reps_ms": times, "median_ms": median, "p25_ms": percentile(times, 0.25),
                        "p75_ms": percentile(times, 0.75), "min_ms": min(times), "max_ms": max(times),
-                       "duckdb_version": duckdb.__version__}
+                       "cpu_wait_ms": waits, "duckdb_version": duckdb.__version__}
                 with open(args.json, "a") as f:
                     f.write(json.dumps(rec) + "\n")
     return 0
