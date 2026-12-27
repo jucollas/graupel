@@ -1,6 +1,6 @@
 # graupel
 
-[![CI](https://github.com/juanccollazos/graupel/actions/workflows/ci.yml/badge.svg)](https://github.com/juanccollazos/graupel/actions/workflows/ci.yml)
+[![CI](https://github.com/jucollas/graupel/actions/workflows/ci.yml/badge.svg)](https://github.com/jucollas/graupel/actions/workflows/ci.yml)
 
 A small analytic query engine in C++20: a columnar file format with min/max
 per block, vectorized execution, block pruning, morsel-driven parallelism and
