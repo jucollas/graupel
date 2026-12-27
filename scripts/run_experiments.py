@@ -14,6 +14,12 @@
   E9 duckdb     DuckDB vs graupel on the same data and thread counts,
                 alternating per query so both see the same background load
 
+Noise: the background load of other processes is measured before and while
+each experiment runs (CPU time of the whole machine minus our own). With
+--wait-quiet the script waits for a quiet machine first, and with --attempts N
+it repeats an experiment (up to N times) while that load exceeded
+--max-background; scripts/report.py uses the last attempt.
+
 Layout variants for E5/E6 (lineitem with only the Q1/Q6 columns, sorted or
 not, several block sizes) are written to <data>/variants/ (outside git).
 Afterwards, scripts/report.py turns the raw file into tables and plots.
@@ -41,11 +47,17 @@ def sh(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 
 
 def cpu_times():
+    """(total, idle) jiffies of all CPUs; guest time is already included in user time."""
     with open("/proc/stat") as f:
-        parts = f.readline().split()[1:]
-    vals = [int(x) for x in parts]
+        vals = [int(x) for x in f.readline().split()[1:9]]
     idle = vals[3] + vals[4]
     return sum(vals), idle
+
+
+def own_cpu_seconds() -> float:
+    """CPU time of this script and of the finished commands it ran (graupel, DuckDB)."""
+    t = os.times()
+    return t.user + t.system + t.children_user + t.children_system
 
 
 def background_cpu(seconds: float = 3.0) -> float:
@@ -104,12 +116,40 @@ class Runner:
         self.raw = os.path.join(args.out, "raw.jsonl")
         self.reps = 5 if args.quick else args.reps
 
-    def note(self, experiment: str):
-        load = background_cpu(2.0 if self.args.quick else 3.0)
-        rec = {"benchmark": "background", "experiment": experiment, "background_cpus": round(load, 2),
-               "loadavg": read_first("/proc/loadavg")}
-        self.append(rec)
-        print(f"== {experiment}: other processes keep {load:.2f} logical CPUs busy", flush=True)
+    def wait_quiet(self):
+        if self.args.wait_quiet <= 0:
+            return
+        deadline = time.monotonic() + self.args.wait_quiet
+        quiet = 0
+        while time.monotonic() < deadline:
+            load = background_cpu(5.0)
+            quiet = quiet + 1 if load < self.args.max_background else 0
+            if quiet >= 3:
+                return
+            print(f"   waiting for a quiet machine: other processes keep {load:.2f} CPUs busy", flush=True)
+        print("   still busy after --wait-quiet seconds, running anyway", flush=True)
+
+    def experiment(self, name: str, body):
+        """Run body() and record the load of other processes before and during it."""
+        for attempt in range(1, self.args.attempts + 1):
+            self.wait_quiet()
+            before = background_cpu(2.0 if self.args.quick else 3.0)
+            print(f"== {name}: other processes keep {before:.2f} logical CPUs busy", flush=True)
+            t0, i0 = cpu_times()
+            own0, w0 = own_cpu_seconds(), time.monotonic()
+            body()
+            t1, i1 = cpu_times()
+            own1, w1 = own_cpu_seconds(), time.monotonic()
+            busy_s = ((t1 - t0) - (i1 - i0)) / os.sysconf("SC_CLK_TCK")
+            during = max(0.0, busy_s - (own1 - own0)) / max(w1 - w0, 1e-9)
+            self.append({"benchmark": "background", "experiment": name, "attempt": attempt,
+                         "background_cpus": round(before, 2), "background_cpus_during": round(during, 2),
+                         "seconds": round(w1 - w0, 1), "loadavg": read_first("/proc/loadavg")})
+            print(f"== {name}: other processes kept {during:.2f} logical CPUs busy while it ran", flush=True)
+            if during <= self.args.max_background:
+                return
+            if attempt < self.args.attempts:
+                print(f"   more than {self.args.max_background} CPUs: repeating {name}", flush=True)
 
     def append(self, rec: dict):
         with open(self.raw, "a") as f:
@@ -163,6 +203,12 @@ def main() -> int:
     p.add_argument("--reps", type=int, default=15)
     p.add_argument("--quick", action="store_true", help="fewer repetitions (for a smoke test)")
     p.add_argument("--only", default="", help="comma-separated subset, e.g. E2,E9")
+    p.add_argument("--wait-quiet", type=float, default=0, metavar="SECONDS",
+                   help="before each experiment, wait up to this long for other processes to go quiet")
+    p.add_argument("--max-background", type=float, default=1.0, metavar="CPUS",
+                   help="what counts as quiet: logical CPUs kept busy by other processes")
+    p.add_argument("--attempts", type=int, default=1,
+                   help="repeat an experiment up to this many times while the machine was not quiet")
     args = p.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -178,34 +224,32 @@ def main() -> int:
     r.append(environment(args))
     threads_all = "1,2,3,4,5,6,7,8"
 
-    if want("E1"):
-        r.note("E1")
+    def e1():
         for q in ("q1", "q6"):
             r.bench("E1", args.data, q, "row", reps=max(3, r.reps // 3))
             r.bench("E1", args.data, q, "vector")
             r.bench("E1", args.data, q, "handcoded")
-    if want("E2"):
-        r.note("E2")
+
+    def e2():
         for q in ("q1", "q3", "q6"):
             r.bench("E2", args.data, q, "vector", threads=threads_all)
         for q in ("q1", "q6"):
             r.bench("E2", args.data, q, "handcoded")
-        for rnd in (2, 3):
-            r.note(f"E2-r{rnd}")
-            for q in ("q1", "q3", "q6"):
-                r.bench(f"E2-r{rnd}", args.data, q, "vector", threads="1,8")
-    if want("E3"):
-        r.note("E3")
+
+    def e2_round(rnd):
+        for q in ("q1", "q3", "q6"):
+            r.bench(f"E2-r{rnd}", args.data, q, "vector", threads="1,8")
+
+    def e3():
         for m in (1024, 4096, 16384, 65536):
             r.bench("E3", args.data, "q1", "vector", threads=8, extra=["--morsel", str(m)])
-    if want("E4"):
-        r.note("E4")
+
+    def e4():
         for b in (16, 64, 256, 1024, 2048, 4096, 16384, 65536):
             for q in ("q1", "q6"):
                 r.bench("E4", args.data, q, "vector", extra=["--batch", str(b), "--morsel", "65536"])
-    variants = prepare_variants(args) if (want("E5") or want("E6")) else {}
-    if want("E5"):
-        r.note("E5")
+
+    def e5():
         for sort in (False, True):
             d = variants[(sort, 65536)]
             for q in ("q6", "q1"):
@@ -213,29 +257,36 @@ def main() -> int:
                 r.bench("E5", d, q, "vector", extra=["--no-prune"])
                 r.bench("E5", d, q, "vector", threads=8)
                 r.bench("E5", d, q, "vector", threads=8, extra=["--no-prune"])
-    if want("E6"):
-        r.note("E6")
+
+    def e6():
         for sort in (False, True):
             for block in BLOCK_SIZES:
                 for q in ("q6", "q1"):
                     r.bench("E6", variants[(sort, block)], q, "vector")
-    if want("E7"):
-        r.note("E7")
+
+    def e7():
         for q in ("q6", "q1"):
             for t in (1, 8):
                 r.bench("E7", args.data, q, "vector", threads=t)
                 r.bench("E7", args.data, q, "vector", threads=t, reps=min(r.reps, 7), extra=["--cold"])
-                r.bench("E7", args.data, q, "vector", threads=t, reps=min(r.reps, 7), extra=["--cold", "--no-prefetch"])
-    if want("E8"):
-        r.note("E8")
+                r.bench("E7", args.data, q, "vector", threads=t, reps=min(r.reps, 7),
+                        extra=["--cold", "--no-prefetch"])
+
+    def e8():
         sh([args.graupel, "membw", "--mb", "256", "--threads", threads_all, "--reps", "15", "--json", raw])
-    if want("E9"):
-        r.note("E9")
+
+    def e9():
         for q in ("q1", "q3", "q6"):
             r.bench("E9", args.data, q, "vector", threads="1,2,4,8")
             sh([sys.executable, os.path.join(os.path.dirname(__file__), "duckdb_bench.py"), "--db",
-                os.path.join(args.data, "tpch.duckdb"), "--queries", q, "--threads", "1,2,4,8", "--reps", str(r.reps),
-                "--json", raw, "--label", "E9"])
+                os.path.join(args.data, "tpch.duckdb"), "--queries", q, "--threads", "1,2,4,8", "--reps",
+                str(r.reps), "--json", raw, "--label", "E9"])
+
+    variants = prepare_variants(args) if (want("E5") or want("E6")) else {}
+    for name, fn in [("E1", e1), ("E2", e2), ("E2-r2", lambda: e2_round(2)), ("E2-r3", lambda: e2_round(3)),
+                     ("E3", e3), ("E4", e4), ("E5", e5), ("E6", e6), ("E7", e7), ("E8", e8), ("E9", e9)]:
+        if want(name.split("-")[0]):
+            r.experiment(name, fn)
     print(f"raw measurements in {raw}; now run: scripts/report.py --raw {raw}")
     return 0
 
