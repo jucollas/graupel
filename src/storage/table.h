@@ -37,6 +37,11 @@ class Table {
   const std::string& path() const { return path_; }
   uint64_t file_size() const { return size_; }
 
+  // Asks the kernel to start reading the chunks of `columns` in `block`
+  // (madvise MADV_WILLNEED), unless the chunk's first page is already in
+  // memory. Only a hint: it never changes results.
+  void prefetch(size_t block, const std::vector<int>& columns) const;
+
   const std::byte* chunk(size_t block, size_t column) const {
     return base_ + meta_.blocks[block].chunks[column].offset;
   }

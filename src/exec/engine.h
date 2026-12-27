@@ -27,6 +27,7 @@ struct ExecOptions {
   uint32_t batch_size = kDefaultBatchSize;
   uint32_t morsel_rows = 16384;
   bool pruning = true;
+  bool prefetch = true;  // read ahead the column chunks of upcoming blocks (cold data)
 };
 
 struct PipelineStats {

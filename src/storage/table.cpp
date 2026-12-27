@@ -476,6 +476,21 @@ Table::~Table() {
   if (base_ != nullptr) ::munmap(const_cast<std::byte*>(base_), size_);
 }
 
+void Table::prefetch(size_t block, const std::vector<int>& columns) const {
+  static const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+  const BlockMeta& b = meta_.blocks[block];
+  for (const int c : columns) {
+    const ChunkMeta& ch = b.chunks[static_cast<size_t>(c)];
+    if (ch.size == 0) continue;
+    const size_t begin = ch.offset / page * page;
+    const size_t end = ch.offset + ch.size;
+    void* addr = const_cast<std::byte*>(base_ + begin);
+    unsigned char resident = 0;
+    if (::mincore(addr, 1, &resident) == 0 && (resident & 1) != 0) continue;  // already cached
+    ::madvise(addr, end - begin, MADV_WILLNEED);
+  }
+}
+
 void evict_from_page_cache(const std::string& path) {
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) throw Error("cannot open '" + path + "'");

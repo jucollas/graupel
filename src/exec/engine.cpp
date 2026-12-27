@@ -173,6 +173,8 @@ void run_pipeline(PipelineSpec& p, const ExecOptions& opts, ThreadPool& pool, Pi
 
   // 1. Pruning and 2. morsel generation.
   std::vector<Morsel> morsels;
+  std::vector<uint32_t> kept;              // surviving blocks, in scan order
+  std::vector<uint32_t> morsel_block_pos;  // morsel -> position of its block in `kept`
   const uint32_t morsel_rows = opts.morsel_rows == 0 ? 1 : opts.morsel_rows;
   for (uint32_t b = 0; b < meta.blocks.size(); ++b) {
     ++st.blocks_total;
@@ -184,9 +186,24 @@ void run_pipeline(PipelineSpec& p, const ExecOptions& opts, ThreadPool& pool, Pi
     st.rows_scanned += block.rows;
     for (uint32_t begin = 0; begin < block.rows; begin += morsel_rows) {
       morsels.push_back({b, begin, std::min(block.rows, begin + morsel_rows)});
+      morsel_block_pos.push_back(static_cast<uint32_t>(kept.size()));
     }
+    kept.push_back(b);
   }
   st.morsels = morsels.size();
+
+  // Read-ahead for cold data: keep the chunks of the next blocks (about 2M
+  // rows, at least 4 blocks) in flight. Without it, page faults on the mapped
+  // file trigger the kernel's read-around, which also reads the columns the
+  // query does not need. The kernel's own read-ahead stays on as a safety net
+  // (with MADV_RANDOM, pages the hint missed became synchronous 4 KB reads and
+  // cold Q1 got slower, although it read only the bytes it needs).
+  size_t lookahead = 0;
+  if (opts.prefetch && !kept.empty()) {
+    const uint64_t avg_rows = std::max<uint64_t>(1, st.rows_scanned / kept.size());
+    lookahead = std::max<size_t>(4, static_cast<size_t>((2u << 20) / avg_rows));
+    for (size_t i = 0; i < std::min(lookahead, kept.size()); ++i) s.table->prefetch(kept[i], s.scan_columns);
+  }
 
   // 3. Parallel phase.
   const int threads = opts.threads;
@@ -207,6 +224,10 @@ void run_pipeline(PipelineSpec& p, const ExecOptions& opts, ThreadPool& pool, Pi
     ScanState scan(*s.table, s.scan_columns, s.scan_schema, opts.batch_size);
     uint64_t taken = 0;
     for (size_t m; (m = next_morsel.fetch_add(1, std::memory_order_relaxed)) < morsels.size();) {
+      if (lookahead != 0 && morsels[m].begin == 0) {
+        const size_t ahead = morsel_block_pos[m] + lookahead;  // first morsel of a block: prefetch one more
+        if (ahead < kept.size()) s.table->prefetch(kept[ahead], s.scan_columns);
+      }
       scan.run(morsels[m], *head);
       ++taken;
     }
