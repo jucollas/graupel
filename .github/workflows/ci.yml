@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Release build + unit tests (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: g++
+            werror: "ON"
+          - compiler: clang++
+            werror: "OFF"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGRAUPEL_NATIVE=OFF -DGRAUPEL_WERROR=${{ matrix.werror }} -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
+      - name: Build
+        run: cmake --build build -j4
+      - name: Unit and differential tests
+        run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    name: Tests under ${{ matrix.preset }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [asan, tsan]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Allow ThreadSanitizer's memory layout
+        # Recent kernels randomize mmap addresses more than TSan supports.
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} -j4
+      - name: Tests
+        env:
+          GRAUPEL_TEST_SCALE: "0.3"
+        run: ctest --preset ${{ matrix.preset }}
+
+  tpch-vs-duckdb:
+    name: TPC-H-derived queries and random queries vs DuckDB (SF 0.01)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install DuckDB
+        run: pip install -r scripts/requirements.txt
+      - name: Build
+        run: |
+          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DGRAUPEL_NATIVE=OFF -DBUILD_TESTING=OFF
+          cmake --build build/release -j4
+      - name: Generate data
+        run: python scripts/gen_data.py --sf 0.01 --out data/sf0.01
+      - name: Q1, Q3, Q6 against DuckDB and tpch_answers()
+        run: python scripts/verify_tpch.py --data data/sf0.01
+      - name: Random queries against DuckDB
+        run: python scripts/fuzz_duckdb.py --data data/sf0.01 --count 300 --seed ${{ github.run_number }}
+      - name: Smoke-test the experiment pipeline
+        run: |
+          python scripts/run_experiments.py --data data/sf0.01 --out results/ci --quick
+          python scripts/report.py --raw results/ci/raw.jsonl
