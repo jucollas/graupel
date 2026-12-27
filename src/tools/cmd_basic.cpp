@@ -118,6 +118,7 @@ int cmd_query(const Args& a) {
   o.batch_size = static_cast<uint32_t>(a.get_int("batch", kDefaultBatchSize));
   o.morsel_rows = static_cast<uint32_t>(a.get_int("morsel", 16384));
   o.pruning = !a.flag("no-prune");
+  o.prefetch = !a.flag("no-prefetch");
   if (a.flag("explain")) {
     std::cout << Engine(catalog, o).explain(tpch_query(q));
     return 0;

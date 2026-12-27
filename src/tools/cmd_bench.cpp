@@ -63,6 +63,18 @@ struct Runner {
   }
 };
 
+// Bytes this process has caused to be read from storage (/proc/self/io), or
+// -1 if unavailable. Includes read-ahead and page-fault reads of mapped files.
+int64_t storage_read_bytes() {
+  std::ifstream f("/proc/self/io");
+  std::string key;
+  int64_t value = 0;
+  while (f >> key >> value) {
+    if (key == "read_bytes:") return value;
+  }
+  return -1;
+}
+
 }  // namespace
 
 int cmd_bench(const Args& a) {
@@ -84,6 +96,7 @@ int cmd_bench(const Args& a) {
     o.batch_size = static_cast<uint32_t>(a.get_int("batch", kDefaultBatchSize));
     o.morsel_rows = static_cast<uint32_t>(a.get_int("morsel", 16384));
     o.pruning = !a.flag("no-prune");
+    o.prefetch = !a.flag("no-prefetch");
     if (engine != "vector" && o.threads != 1) throw Error("the " + engine + " engine is single-threaded; use --threads 1");
     Runner runner{engine, query, catalog, o, nullptr};
     if (engine == "vector") runner.vector_engine = std::make_unique<Engine>(catalog, o);
@@ -117,7 +130,7 @@ int cmd_bench(const Args& a) {
     for (int i = 1; i < warmup; ++i) runner.run(nullptr);
     const std::vector<std::string> paths = catalog.open_paths();
 
-    std::vector<double> times, run_ms, combine_ms, resident;
+    std::vector<double> times, run_ms, combine_ms, resident, read_mb;
     QueryStats last;
     CounterSample total_counters;
     for (int rep = 0; rep < reps; ++rep) {
@@ -131,11 +144,14 @@ int cmd_bench(const Args& a) {
         resident.push_back(paths.empty() ? 0 : res / static_cast<double>(paths.size()));
       }
       QueryStats st;
+      const int64_t io0 = storage_read_bytes();
       const CounterSample c0 = read_counters();
       const double t0 = now_ms();
       ResultTable r = runner.run(&st);
       const double t1 = now_ms();
       total_counters += read_counters() - c0;
+      const int64_t io1 = storage_read_bytes();
+      if (io0 >= 0 && io1 >= 0) read_mb.push_back(static_cast<double>(io1 - io0) / 1e6);
       std::string why;
       if (!results_equal(reference, r, 1e-9, &why)) throw Error("result changed between repetitions: " + why);
       times.push_back(t1 - t0);
@@ -167,6 +183,7 @@ int cmd_bench(const Args& a) {
                 percentile(times, 0.75), *std::min_element(times.begin(), times.end()),
                 *std::max_element(times.begin(), times.end()));
     if (engine == "vector") std::printf("  blocks %llu/%llu scanned", static_cast<unsigned long long>(blocks - pruned), static_cast<unsigned long long>(blocks));
+    if (cold && !read_mb.empty()) std::printf("  read from storage %.0f MB", percentile(read_mb, 0.5));
     std::printf("\n");
 
     if (a.has("json")) {
@@ -187,6 +204,8 @@ int cmd_bench(const Args& a) {
       j += ",\"rows_scanned\":" + std::to_string(rows);
       j += ",\"morsels_per_thread\":" + json_list(morsels_per_thread) + ",\"busy_ms_per_thread\":" + json_list(busy);
       if (cold) j += ",\"resident_fraction_before\":" + json_list(resident);
+      j += std::string(",\"prefetch\":") + (o.prefetch ? "true" : "false");
+      if (!read_mb.empty()) j += ",\"storage_read_mb\":" + json_list(read_mb);
       if (counters && counter_error.empty()) {
         const double r = static_cast<double>(reps);
         j += ",\"counters_per_rep\":{\"cycles\":" + d(static_cast<double>(total_counters.cycles) / r) +

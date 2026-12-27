@@ -19,11 +19,11 @@ commands:
             --table FILE [--column NAME]   (per-block zone maps of one column)
   query   Run a TPC-H-derived query and print the result.
             --data DIR --query q1|q3|q6 [--engine vector|row|handcoded]
-            [--threads N] [--batch N] [--morsel N] [--no-prune] [--stats] [--explain]
+            [--threads N] [--batch N] [--morsel N] [--no-prune] [--no-prefetch] [--stats] [--explain]
   bench   Time a query (repetitions, median and spread, JSON output).
             --data DIR --query q1|q3|q6 [--engine vector|row|handcoded]
             [--threads 1,2,4,8] [--batch 2048] [--morsel 16384] [--reps 10]
-            [--warmup 2] [--no-prune] [--cold] [--counters] [--json FILE] [--label TEXT]
+            [--warmup 2] [--no-prune] [--no-prefetch] [--cold] [--counters] [--json FILE] [--label TEXT]
   fuzz    Generate random queries, check vectorized == row engine, and write
           SQL + results for comparison against DuckDB.
             --data DIR --out DIR [--table lineitem] [--count 100] [--seed 1] [--max-threads 8]
@@ -49,11 +49,11 @@ int main(int argc, char** argv) {
     if (cmd == "info") return cmd_info(Args(argc, argv, 2, {"table", "column"}));
     if (cmd == "query") {
       return cmd_query(Args(argc, argv, 2,
-                            {"data", "query", "engine", "threads", "batch", "morsel", "no-prune", "stats", "explain"}));
+                            {"data", "query", "engine", "threads", "batch", "morsel", "no-prune", "no-prefetch", "stats", "explain"}));
     }
     if (cmd == "bench") {
       return cmd_bench(Args(argc, argv, 2,
-                            {"data", "query", "engine", "threads", "batch", "morsel", "reps", "warmup", "no-prune",
+                            {"data", "query", "engine", "threads", "batch", "morsel", "reps", "warmup", "no-prune", "no-prefetch",
                              "cold", "counters", "json", "label"}));
     }
     if (cmd == "fuzz") return cmd_fuzz(Args(argc, argv, 2, {"data", "out", "table", "count", "seed", "max-threads"}));
