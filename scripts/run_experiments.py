@@ -228,7 +228,7 @@ def main() -> int:
                 r.bench("E7", args.data, q, "vector", threads=t, reps=min(r.reps, 7), extra=["--cold", "--no-prefetch"])
     if want("E8"):
         r.note("E8")
-        sh([args.graupel, "membw", "--mb", "1024", "--threads", threads_all, "--reps", "7", "--json", raw])
+        sh([args.graupel, "membw", "--mb", "256", "--threads", threads_all, "--reps", "15", "--json", raw])
     if want("E9"):
         r.note("E9")
         for q in ("q1", "q3", "q6"):
