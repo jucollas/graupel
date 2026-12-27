@@ -1,0 +1,190 @@
+# DuckDB 2.0.1, 1 thread(s), database data/sf1/tpch.duckdb
+
+## Storage of lineitem columns (pragma_storage_info)
+
+DuckDB 2.0 reports the compression method of every segment, not its size.
+
+column             compression (share of segments)                 graupel bytes/value
+l_quantity         BitPacking 100%                                                   8
+l_extendedprice    BitPacking 100%                                                   8
+l_discount         BitPacking 100%                                                   8
+l_tax              BitPacking 100%                                                   8
+l_returnflag       DICT_FSST 100%                                                    4
+l_linestatus       DICT_FSST 100%                                                    4
+l_shipdate         BitPacking 100%                                                   4
+l_orderkey         BitPacking 100%                                                   8
+
+## EXPLAIN ANALYZE Q1
+
+╭─ Summary ──────────╮
+│ Total Time: 0.217s │
+╰────────────────────╯
+╭─ Projection ──────────────────────────────────╮
+│ Projections:                                  │
+│ __internal_decompress_string(#0),             │
+│ __internal_decompress_string(#1), #2, #3, #4, │
+│ #5, #6, #7, #8, #9                            │
+│ 4 rows                                    0µs │
+╰───────────────────────┬───────────────────────╯
+╭─ Order By ────────────┴───────────────────────╮
+│ Order By: l_returnflag ASC, l_linestatus ASC  │
+│ 4 rows                                    0µs │
+╰───────────────────────┬───────────────────────╯
+╭─ Projection ──────────┴───────────────────────╮
+│ Projections:                                  │
+│ __internal_compress_string_utinyint(#0),      │
+│ __internal_compress_string_utinyint(#1), #2,  │
+│ #3, #4, #5, #6, #7, #8, #9                    │
+│ 4 rows                                    0µs │
+╰───────────────────────┬───────────────────────╯
+╭─ Projection ──────────┴───────────────────────╮
+│ Projections:                                  │
+│ #0, #1, #2, #3, #4, #5,                       │
+│ "/"(CAST(#6 AS DOUBLE), CAST(#10 AS DOUBLE)), │
+│ "/"(CAST(#7 AS DOUBLE), CAST(#11 AS DOUBLE)), │
+│ "/"(CAST(#8 AS DOUBLE), CAST(#12 AS DOUBLE)), │
+│ #9                                            │
+│ 4 rows                                    0µs │
+╰───────────────────────┬───────────────────────╯
+╭─ Projection ──────────┴───────────────────────╮
+│ Projections:                                  │
+│ __internal_decompress_string(#0),             │
+│ __internal_decompress_string(#1), #2, #3, #4, │
+│ #5, #2, #3, #6, #7, #7, #7, #7                │
+│ 4 rows                                    0µs │
+╰───────────────────────┬───────────────────────╯
+╭─ Perfect Hash Group By ───────────────────────╮
+│ Groups: #0, #1                                │
+│ Aggregates: sum_no_overflow(#2),              │
+│             sum_no_overflow(#3),              │
+│             sum_no_overflow(#4),              │
+│             sum_no_overflow(#5),              │
+│             sum_no_overflow(#6), count_star() │
+│ 4 rows                                 80.0ms │
+╰───────────────────────┒┎──────────────────────╯
+╭─ Projection ──────────┚┖──────────────────────╮
+│ Projections: l_returnflag, l_linestatus,      │
+│              l_quantity, l_extendedprice, #4, │
+│              #4 * (1.00 + l_tax), l_discount  │
+│ 5,916,591 rows                         20.0ms │
+╰───────────────────────┒┎──────────────────────╯
+╭─ Projection ──────────┚┖──────────────────────╮
+│ Projections:                                  │
+│ __internal_compress_string_utinyint(#0),      │
+│ __internal_compress_string_utinyint(#1), #2,  │
+│ #3, #4, #5, #6                                │
+│ 5,916,591 rows                            0µs │
+╰───────────────────────┒┎──────────────────────╯
+╭─ Projection ──────────┚┖──────────────────────╮
+│ Projections:                                  │
+│ l_returnflag, l_linestatus, l_quantity,       │
+│ l_extendedprice,                              │
+│ l_extendedprice * (1.00 - l_discount), l_tax, │
+│ l_discount                                    │
+│ 5,916,591 rows                         20.0ms │
+╰───────────────────────┒┎──────────────────────╯
+╭─ Table Scan ──────────┚┖──────────────────────╮
+│ Table: tpch.main.lineitem                     │
+│ Type: Sequential Scan                         │
+│ Projections: l_returnflag, l_linestatus,      │
+│              l_quantity, l_extendedprice,     │
+│              l_discount, l_tax                │
+│ Filters:                                      │
+│ l_shipdate <= '1998-09-02'::DATE              │
+│ Row Groups Scanned: 49 / 49                   │
+│ 5,916,591 rows                         90.0ms │
+╰───────────────────────────────────────────────╯
+
+
+## EXPLAIN ANALYZE Q3
+
+╭─ Summary ──────────╮
+│ Total Time: 0.118s │
+╰────────────────────╯
+╭─ Top N ──────────────────────────────────╮
+│ Top: 10                                  │
+│ Order By: revenue DESC, o_orderdate ASC  │
+│ 10 rows                              0µs │
+╰─────────────────────┬────────────────────╯
+╭─ Projection ────────┴────────────────────╮
+│ Projections: l_orderkey, revenue,        │
+│              o_orderdate, o_shippriority │
+│ 11,620 rows                          0µs │
+╰─────────────────────┬────────────────────╯
+╭─ Projection ────────┴────────────────────╮
+│ Projections: CAST(#0 AS BIGINT), #1,     │
+│              CAST(#2 AS INTEGER), #3     │
+│ 11,620 rows                          0µs │
+╰─────────────────────┬────────────────────╯
+╭─ Hash Group By ─────┴────────────────────╮
+│ Groups: #0, #1, #2                       │
+│ Aggregates: sum(#3)                      │
+│ 11,620 rows                          0µs │
+╰─────────────────────┬────────────────────╯
+╭─ Projection ────────┴────────────────────╮
+│ Projections:                             │
+│ l_orderkey, o_orderdate, o_shippriority, │
+│ l_extendedprice * (1.00 - l_discount)    │
+│ 30,519 rows                          0µs │
+╰─────────────────────┬────────────────────╯
+╭─ Projection ────────┴────────────────────╮
+│ Projections: #0, #1,                     │
+│              CAST(#2 AS INTEGER), #3,    │
+│              CAST(#4 AS TINYINT)         │
+│ 30,519 rows                          0µs │
+╰─────────────────────┬────────────────────╯
+╭─ Hash Join ─────────┴────────────────────╮
+│ Join Type: INNER                         │
+│ Conditions: l_orderkey = o_orderkey      │
+│ 30,519 rows                       20.0ms │
+╰─────────────────────┬────────────────────╯
+                      ├───────────────────────────────────────────┰┒
+╭─ Table Scan ────────┴────────────────────╮  ╭─ Hash Join ───────┚┖──────────────────╮
+│ Table: tpch.main.lineitem                │  │ Join Type: INNER                      │
+│ Type: Sequential Scan                    │  │ Conditions: o_custkey = c_custkey     │
+│ Projections: l_orderkey,                 │  │ 147,126 rows                      0µs │
+│              l_extendedprice, l_discount │  ╰───────────────────┰┰──────────────────╯
+│ Filters: l_shipdate > '1995-03-15'::DATE │                      ┃┠────────────────────────────────────────╮
+│ Dynamic Filters:                         │  ╭─ Table Scan ──────┚┖──────────────────╮  ╭─ Filter ─────────┴─────────────────╮
+│ optional: l_orderkey IN PRF(o_orderkey)  │  │ Table: tpch.main.orders               │  │ Expression: c_custkey <= 149999    │
+│ Row Groups Scanned: 49 / 49              │  │ Type: Sequential Scan                 │  │ 30,142 rows                    0µs │
+│ 30,519 rows                       50.0ms │  │ Projections: o_custkey, o_orderkey,   │  ╰──────────────────┬─────────────────╯
+╰──────────────────────────────────────────╯  │              o_orderdate,             │  ╭─ Table Scan ─────┴─────────────────╮
+                                              │              o_shippriority           │  │ Table: tpch.main.customer          │
+                                              │ Filters:                              │  │ Type: Sequential Scan              │
+                                              │ o_orderdate < '1995-03-15'::DATE      │  │ Projections: c_custkey             │
+                                              │ Dynamic Filters:                      │  │ Filters: c_mktsegment = 'BUILDING' │
+                                              │ optional: o_custkey IN PRF(c_custkey) │  │ Row Groups Scanned: 2 / 2          │
+                                              │ Row Groups Scanned: 14 / 14           │  │ 30,142 rows                    0µs │
+                                              │ 147,126 rows                   10.0ms │  ╰────────────────────────────────────╯
+                                              ╰───────────────────────────────────────╯
+
+
+lineitem rows with l_shipdate > 1995-03-15 (the rows graupel's hash join probes): 3,241,776
+
+## EXPLAIN ANALYZE Q6
+
+╭─ Summary ───────────╮
+│ Total Time: 0.0596s │
+╰─────────────────────╯
+╭─ Ungrouped Aggregate ─────────────────────────────────────────────────────╮
+│ Aggregates: sum_no_overflow(#0)                                           │
+│ 1 row                                                                 0µs │
+╰─────────────────────────────────────┒┎────────────────────────────────────╯
+╭─ Projection ────────────────────────┚┖────────────────────────────────────╮
+│ Projections:                                                              │
+│ l_extendedprice * l_discount                                              │
+│ 114,160 rows                                                          0µs │
+╰─────────────────────────────────────┒┎────────────────────────────────────╯
+╭─ Table Scan ────────────────────────┚┖────────────────────────────────────╮
+│ Table: tpch.main.lineitem                                                 │
+│ Type: Sequential Scan                                                     │
+│ Projections: l_discount, l_extendedprice                                  │
+│ Filters:                                                                  │
+│ (l_shipdate >= '1994-01-01'::DATE) AND (l_shipdate < '1995-01-01'::DATE), │
+│ (l_discount >= 0.05) AND (l_discount <= 0.07), l_quantity < 24.00         │
+│ Row Groups Scanned: 49 / 49                                               │
+│ 114,160 rows                                                       50.0ms │
+╰───────────────────────────────────────────────────────────────────────────╯
+
+
